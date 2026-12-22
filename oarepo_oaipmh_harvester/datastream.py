@@ -19,6 +19,10 @@ passed to the writers either, so the failure would never get to the harvest reco
   the local record as it is;
 * each writer in [CatchingWriter][oarepo_oaipmh_harvester.datastream.CatchingWriter] -
   any exception is stored on the entry as `exc`.
+
+The reader of an incremental harvest is wrapped in
+[EmptySourceReader][oarepo_oaipmh_harvester.datastream.EmptySourceReader], so that a source
+without new records is a successful harvest of zero records.
 """
 
 from __future__ import annotations
@@ -26,18 +30,23 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, override
 
 from flask import current_app
+from httpx import HTTPStatusError
 from invenio_db import db
 from invenio_vocabularies.datastreams.datastreams import DataStream
-from invenio_vocabularies.datastreams.errors import TransformerError
+from invenio_vocabularies.datastreams.errors import ReaderError, TransformerError
 from invenio_vocabularies.datastreams.factories import (
     ReaderFactory,
     TransformerFactory,
     WriterFactory,
 )
+from invenio_vocabularies.datastreams.readers import BaseReader
 from invenio_vocabularies.datastreams.transformers import BaseTransformer
 from invenio_vocabularies.datastreams.writers import BaseWriter
+from oaipmh_scythe import NoRecordsMatch
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from invenio_vocabularies.datastreams.datastreams import StreamEntry
 
 
@@ -59,6 +68,39 @@ def _oai_record(entry: Any) -> Any:
             if _is_oai_record(entry.get(key)):
                 return entry[key]
     return None
+
+
+def _no_records_match(err: HTTPStatusError | ReaderError) -> bool:
+    """Return whether the source answered with the OAI-PMH error `noRecordsMatch`."""
+    if isinstance(err, HTTPStatusError):
+        # InvenioRDM sends OAI-PMH errors with HTTP 422, scythe raises before reading them
+        return b"noRecordsMatch" in err.response.content
+    # the invenio reader raises ReaderError while handling scythe's NoRecordsMatch
+    return isinstance(err.__context__, NoRecordsMatch)
+
+
+class EmptySourceReader(BaseReader):
+    """Read nothing instead of raising an exception if the source has no matching records."""
+
+    def __init__(self, reader: BaseReader) -> None:
+        """Wrap the reader."""
+        super().__init__()
+        self._reader = reader
+
+    @override
+    def read(self, item: Any = None, *args: Any, **kwargs: Any) -> Generator[Any]:
+        """Read the entries of the wrapped reader."""
+        empty = True
+        try:
+            for entry in self._reader.read(item, *args, **kwargs):
+                empty = False
+                yield entry
+        except (HTTPStatusError, ReaderError) as err:
+            # after some records it would mean an incomplete harvest, not an empty one
+            if not (empty and _no_records_match(err)):
+                raise
+
+    _iter = read  # abstract in BaseReader, called only by its `read`
 
 
 class CatchingTransformer(BaseTransformer):
@@ -124,15 +166,25 @@ class CatchingWriter(BaseWriter):
         return [self.write(stream_entry, *args, **kwargs) for stream_entry in stream_entries]
 
 
+def _create_reader(config: dict) -> BaseReader:
+    """Create a reader, only an incremental harvest may find no records.
+
+    An empty full harvest can mean a mistyped set. If it succeeded, the next scheduled run
+    would start from it and never read the older records.
+    """
+    reader = ReaderFactory.create(config)
+    return EmptySourceReader(reader) if config.get("args", {}).get("from_date") else reader
+
+
 def create_datastream(
     readers_config: list[dict],
     transformers_config: list[dict],
     writers_config: list[dict],
     **kwargs: Any,
 ) -> DataStream:
-    """Create a datastream (as `DataStreamFactory.create`) with error catching transformers and writers."""
+    """Create a datastream (as `DataStreamFactory.create`) with wrapped readers, transformers and writers."""
     return DataStream(
-        readers=[ReaderFactory.create(config) for config in readers_config],
+        readers=[_create_reader(config) for config in readers_config],
         transformers=[CatchingTransformer(TransformerFactory.create(config)) for config in transformers_config],
         writers=[CatchingWriter(WriterFactory.create(config)) for config in writers_config],
         **kwargs,
