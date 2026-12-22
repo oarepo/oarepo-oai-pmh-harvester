@@ -114,7 +114,8 @@ Honour `from_date` - otherwise every scheduled harvest reads the whole source - 
     wrap into an OAI record and yield - and do any parsing or conversion of the payload
     in a transformer, where a failure affects only that record. Let network errors
     propagate: the harvest fails and the next run picks the records up again (scheduled
-    runs harvest from the last successful run).
+    runs harvest from the last successful run). The only exception is the OAI-PMH error
+    `noRecordsMatch` in an incremental harvest: the harvest succeeds with zero records.
 
 Example - a reader of a paginated JSON API:
 

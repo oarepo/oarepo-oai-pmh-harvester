@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from invenio_access.permissions import system_identity
 from invenio_indexer.tasks import process_bulk_queue
@@ -63,6 +65,51 @@ def test_harvest_task(app, db, search_clear, test_model, test_service, location,
     current_oai_record_service.search(system_identity).to_dict()
     oai_results = current_oai_record_service.search(system_identity).to_dict()
     assert oai_results["hits"]["total"] == 2
+
+
+NO_RECORDS = '<error code="noRecordsMatch"/>'
+FIRST_PAGE = """
+<ListRecords>
+  <record><header status="deleted"><identifier>oai:a:1</identifier><datestamp>2025-01-02</datestamp></header></record>
+  <resumptionToken>next</resumptionToken>
+</ListRecords>
+"""
+
+
+@pytest.mark.parametrize(
+    ("since", "responses", "succeeds"),
+    [
+        ("2025-01-01", [(422, NO_RECORDS)], True),  # InvenioRDM sends OAI-PMH errors with HTTP 422
+        ("2025-01-01", [(200, NO_RECORDS)], True),
+        (None, [(422, NO_RECORDS)], False),  # full harvest, can be a mistyped set
+        ("2025-01-01", [(200, FIRST_PAGE), (422, NO_RECORDS)], False),  # incomplete harvest
+        ("2025-01-01", [(422, '<error code="badArgument"/>')], False),
+        ("2025-01-01", [(500, "")], False),
+    ],
+)
+def test_harvest_without_new_records(app, db, search_clear, test_model, harvester, mocker, since, responses, succeeds):
+    """An incremental harvest without new records succeeds with zero records, other errors still fail."""
+    mocker.patch("oarepo_oaipmh_harvester.tasks._oai_granularity", return_value=None)
+    mocker.patch(
+        "oaipmh_scythe.client.Scythe._request",
+        side_effect=[
+            httpx.Response(
+                status_code,
+                text=f'<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">{content}</OAI-PMH>',
+                request=httpx.Request("GET", "https://zenodo.org/oai2d"),
+            )
+            for status_code, content in responses
+        ],
+    )
+    send_report = mocker.patch("oarepo_oaipmh_harvester.tasks.send_harvest_report")
+
+    with nullcontext() if succeeds else pytest.raises(httpx.HTTPStatusError):
+        harvest_oaipmh_records(harvester_id=harvester, since=since)
+
+    report = send_report.call_args.args[1]
+    assert bool(report.error) != succeeds
+    # only the record of the first page, if there was one
+    assert (report.ok, report.failed) == (len(responses) - 1, 0)
 
 
 def test_start_harvest_via_service(app, db, search_clear, harvester, mocker):
